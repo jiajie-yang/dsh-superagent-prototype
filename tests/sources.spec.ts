@@ -277,6 +277,73 @@ describe('feishu source', () => {
     expect(lark).toHaveBeenCalled()
     h.store.close()
   })
+  it('polls again when a resumed Ticket ends a second time', async () => {
+    const h = host()
+    const source = feishuTrigger({ message_id: 'om_root', chat_id: 'oc_1', chat_type: 'group', sender_id: MEMBER, sender_type: 'user',
+      content: '@bot fix', create_time: '1', mentions: [{ id: 'ou_bot' }] }, 'ou_bot', 'cli_bot')!
+    h.store.triggers.save(source)
+    subscribed(h, source.threads[0]!, { chatId: 'oc_1', messageId: 'om_root', sourceTriggerId: source.id })
+    h.store.threads.save({ ...h.store.threads.get('feishu:oc_1:om_root')!, createdAt: '2025-09-01T00:00:00Z',
+      lastAt: new Date().toISOString() })
+    const ticket = (assignmentIds: string[], ended: boolean) => ({ ...openTicket('ticket'),
+      assignments: assignmentIds.map(id => ({ id, state: 'ended' as const, createdAt: new Date().toISOString() })),
+      ...ended ? { ended: { at: new Date().toISOString(), by: 'human' as const, outcome: 'completed' as const } } : {} })
+    const lark = vi.spyOn(h.commands, 'lark').mockImplementation(async args => {
+      if (args[0] === 'api') return { items: [{ message_id: 'om_root', chat_id: 'oc_1', thread_id: 'omt_1' }] }
+      if (args[1] === '+messages-mget') return { messages: [] }
+      return { thread_id: 'omt_1', has_more: false, messages: [] }
+    })
+    await pollFeishuThreads(h)
+    h.store.tickets.save(ticket(['a1'], true))
+    lark.mockClear()
+    await pollFeishuThreads(h)
+    expect(lark).toHaveBeenCalled()
+    // The same Ticket resumes with a new Assignment and ends again.
+    h.store.tickets.save(ticket(['a1', 'a2'], false))
+    await pollFeishuThreads(h)
+    lark.mockClear()
+    h.store.tickets.save(ticket(['a1', 'a2'], true))
+    await pollFeishuThreads(h)
+    expect(lark).toHaveBeenCalled()
+    h.store.close()
+  })
+  it('records nothing for a Thread the Source stopped before reading it', async () => {
+    const h = host()
+    const make = (messageId: string) => {
+      const source = feishuTrigger({ message_id: messageId, chat_id: 'oc_1', chat_type: 'group', sender_id: MEMBER, sender_type: 'user',
+        content: '@bot fix', create_time: '1', mentions: [{ id: 'ou_bot' }] }, 'ou_bot', 'cli_bot')!
+      h.store.triggers.save(source)
+      subscribed(h, source.threads[0]!, { chatId: 'oc_1', messageId, sourceTriggerId: source.id })
+      h.store.threads.save({ ...h.store.threads.get(`feishu:oc_1:${messageId}`)!, createdAt: '2025-09-01T00:00:00Z',
+        lastAt: new Date().toISOString() })
+    }
+    make('om_a'); make('om_b')
+    let turnedOff = false
+    vi.spyOn(h.commands, 'lark').mockImplementation(async args => {
+      const params = args.includes('--params') ? JSON.parse(args[args.indexOf('--params') + 1]!) as { message_ids?: string[] } : {}
+      if (args[0] === 'api') return { items: (params.message_ids ?? []).map(id => ({ message_id: id, chat_id: 'oc_1', thread_id: `omt_${id}` })) }
+      if (args[1] === '+messages-mget') return { messages: [] }
+      // The Source is switched off while the first Thread is being read.
+      if (!turnedOff) {
+        turnedOff = true
+        const current = h.store.settings()
+        h.store.saveSettings({ ...current, sources: { ...current.sources, feishu: { ...current.sources.feishu, enabled: false } } })
+      }
+      const threadArg = args.indexOf('--thread')
+      return { thread_id: threadArg >= 0 ? args[threadArg + 1] : '', has_more: false, messages: [] }
+    })
+    await pollFeishuThreads(h)
+    const stamped = ['om_a', 'om_b'].filter(id => h.store.get(`feishu-thread-polled:feishu:oc_1:${id}`))
+    expect(stamped).toHaveLength(1)
+    // Re-enabling the Source polls the Thread that was never read.
+    const current = h.store.settings()
+    h.store.saveSettings({ ...current, sources: { ...current.sources, feishu: { ...current.sources.feishu, enabled: true } } })
+    const lark = h.commands.lark as unknown as ReturnType<typeof vi.fn>
+    lark.mockClear()
+    await pollFeishuThreads(h)
+    expect(lark).toHaveBeenCalled()
+    h.store.close()
+  })
   it('leaves a Thread outside the two-week horizon alone without writing state', async () => {
     const h = host()
     const source = feishuTrigger({ message_id: 'om_root', chat_id: 'oc_1', chat_type: 'group', sender_id: MEMBER, sender_type: 'user',

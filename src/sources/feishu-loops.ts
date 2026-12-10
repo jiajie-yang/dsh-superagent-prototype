@@ -241,7 +241,8 @@ export async function pollThreads(ctx: SourceContext, signal?: AbortSignal, tall
   await pollEach(ctx, SOURCE, () => !!signal?.aborted, async thread => {
     // Snapshot the ended Tickets before reading: one that ends during this poll still earns the next round.
     const ended = endedTickets(ctx, thread)
-    await pollThread(ctx, thread, signal, tally)
+    // A poll the Source stopped mid-round reads nothing, so it records neither success nor the snapshot.
+    if (!await pollThread(ctx, thread, signal, tally)) return
     ctx.state.set(KV.feishu.ended(thread.key), ended)
     // Only a completed poll refreshes the idle cadence, so a retry after a failure is not followed by a redundant round.
     ctx.state.set(KV.feishu.polled(thread.key), new Date().toISOString())
@@ -258,16 +259,20 @@ export async function pollThreads(ctx: SourceContext, signal?: AbortSignal, tall
     return Number.isFinite(last) && Date.now() - last < idleMs
   })
 }
-/** IDs of the Thread's subscribed Tickets that are already ended; their end times may predate or follow this poll. */
+/**
+ * Identities of the Thread's ended Tickets: a Ticket resumed after an end gets a new Assignment, so its next end is a new
+ * identity and earns another poll. End times are not comparable with poll times (a remote merge time may predate them).
+ */
 function endedTickets(ctx: SourceContext, thread: Thread): string[] {
-  return thread.subscriptions.map(id => ctx.tickets.get(id)).filter(ticket => !!ticket?.ended).map(ticket => ticket!.id)
+  return thread.subscriptions.map(id => ctx.tickets.get(id)).filter(ticket => !!ticket?.ended)
+    .map(ticket => `${ticket!.id}:${ticket!.assignments.at(-1)?.id ?? ''}`)
 }
-async function pollThread(ctx: SourceContext, thread: Thread, signal?: AbortSignal, tally?: Tally): Promise<void> {
+async function pollThread(ctx: SourceContext, thread: Thread, signal?: AbortSignal, tally?: Tally): Promise<boolean> {
   const ref = threadRef(ctx, thread)
   if (!ref) throw new Error('Subscribed thread has no retained source message')
   const config = enabled(ctx)
-  // The Source was turned off; the next round polls again.
-  if (!config) return
+  // The Source was turned off; nothing was read, so the caller records no success.
+  if (!config) return false
   const commands = ctx.commands.withSignal(signal)
   const pageSize = config.readPageSize
   const checkpoint = KV.feishu.seen(thread.key)
@@ -286,7 +291,7 @@ async function pollThread(ctx: SourceContext, thread: Thread, signal?: AbortSign
   const root = thread.ref.id.slice(thread.ref.id.indexOf(':') + 1)
   let resource: string | null = `feishu/${ref.triggerId}/thread`
   while (resource) {
-    if (signal?.aborted) return
+    if (signal?.aborted) return false
     const result = await readFeishu(commands, ref, resource, pageSize, 'desc')
     if (!('messages' in result)) throw new Error('Expected Feishu thread messages')
     if (tally && 'skipped' in result) tally.skipped += result.skipped ?? 0
@@ -296,7 +301,7 @@ async function pollThread(ctx: SourceContext, thread: Thread, signal?: AbortSign
     const encounteredKnown = result.messages.some(message => known.has(message.message_id))
     const { botId, appId } = bot(ctx)
     for (const message of result.messages.filter(item => !known.has(item.message_id) && !item.deleted).reverse()) {
-      if (signal?.aborted) return
+      if (signal?.aborted) return false
       const trigger = feishuTrigger(topicEvent(message, ref.chatId, direct, root), botId, appId)
       // Ignore messages older than the thread subscription on initial poll.
       if (!trigger || (!initialized && Date.parse(trigger.at) < since)) continue
@@ -308,4 +313,5 @@ async function pollThread(ctx: SourceContext, thread: Thread, signal?: AbortSign
     resource = result.next_resource
   }
   ctx.state.set(KV.feishu.initialized(thread.key), true)
+  return true
 }

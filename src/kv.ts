@@ -60,5 +60,9 @@ export const KV = {
    */
   feishu: { chats: record<Record<string, boolean>>('feishu-chats'), history: family<string, [chat: string]>('feishu-history:'),
     topics: family<Record<string, string>, [chat: string]>('feishu-history-threads:'),
-    seen: family<string[], [thread: string]>('thread-seen:'), initialized: family<boolean, [thread: string]>('thread-initialized:') },
+    seen: family<string[], [thread: string]>('thread-seen:'), initialized: family<boolean, [thread: string]>('thread-initialized:'),
+    /** Last time an idle (no live ticket) thread was polled; throttles reads to at most one per configured interval. */
+    polled: family<string, [thread: string]>('feishu-thread-polled:'),
+    /** Tickets seen already ended when a poll started; a Ticket ending afterwards earns one more poll. */
+    ended: family<string[], [thread: string]>('feishu-thread-ended:') },
 }

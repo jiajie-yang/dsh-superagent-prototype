@@ -115,6 +115,8 @@ Threads followed only for context still deliver messages, but do not give the Ti
 
 Sources poll subscribed Threads while a live Ticket subscribes, and for two weeks after the later of the last Trigger and the subscribing Tickets' end. Afterwards, messages arrive only through ordinary intake: GitHub notifications or Feishu live events.
 
+Polling costs one read per Thread and per chat topic. Feishu polls subscribed Threads every minute while a Ticket subscribes, and a Thread without a live Ticket at most every `idleThreadSeconds` (default 600); it recovers missed chat and topic messages every `pollSeconds` (default 300) and refreshes the chat list every 30 minutes. A Thread whose Ticket just ended is polled again on the next round.
+
 ## Failure and recovery
 
 ### Executor blocked or failed

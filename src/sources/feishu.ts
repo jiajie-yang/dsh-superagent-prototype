@@ -26,6 +26,9 @@ const FeishuConfigSchema = FeishuBotSchema.extend({
     .default([]),
   directMessages: z.boolean().default(true),
   otherChats: z.enum(['none', 'mentions']).default('none'),
+  /** Background read cadences; they trade freshness for markedly fewer Feishu API reads. */
+  pollSeconds: z.number().int().min(60).max(3600).default(300),
+  idleThreadSeconds: z.number().int().min(300).max(86400).default(600),
 }).strict()
 export type FeishuConfig = z.infer<typeof FeishuConfigSchema>
 export const feishuKind: SourceKind<FeishuConfig> = {
@@ -49,6 +52,10 @@ export const feishuKind: SourceKind<FeishuConfig> = {
     { key: 'readPageSize', type: 'number', advanced: true, min: 1, max: 50, label: { zh: '每页消息数', en: 'Messages per page' }, hint: { zh: '智能体读取线程和群历史时，每页的消息数。', en: 'Messages per page when agents read Threads and chat history.' } },
     { key: 'linkTimeoutMs', type: 'number', advanced: true, min: 1, max: 90000, label: { zh: '原消息链接的查询时限 / 毫秒', en: 'Original message link time limit / ms' },
       hint: { zh: '查询原消息链接最多等待的时间；超时后智能体改为直接读取原消息。', en: 'How long to wait for an original message\'s link; after that, agents read the message itself.' } },
+    { key: 'pollSeconds', type: 'number', advanced: true, min: 60, max: 3600, label: { zh: '轮询间隔 / 秒', en: 'Poll seconds' },
+      hint: { zh: '补收群与话题中遗漏消息的间隔。这类扫描按话题数计费，调大可显著减少飞书 API 调用。', en: 'How often missed chat and topic messages are recovered. The scan costs one read per topic, so a larger value markedly reduces Feishu API calls.' } },
+    { key: 'idleThreadSeconds', type: 'number', advanced: true, min: 300, max: 86400, label: { zh: '无活动线程轮询间隔 / 秒', en: 'Idle thread poll interval / seconds' },
+      hint: { zh: '没有进行中工单的已订阅线程，最多按这个间隔轮询一次；进行中的工单仍每轮都查。关单后该线程会先立即再查一次。', en: 'A subscribed Thread without a live Ticket is polled at most this often; Threads with live Tickets are still checked every round. A Thread whose Ticket just ended is checked once more first.' } },
   ],
   health: ['feishu', 'history'],
   scope({ meta }, config) {

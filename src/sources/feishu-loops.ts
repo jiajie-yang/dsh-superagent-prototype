@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
-import { threadKey, type Thread, type Trigger } from '../core/index.ts'
+import { liveTicket, threadKey, type Thread, type Trigger } from '../core/index.ts'
 import { feishuChatLink } from './feishu-channel.ts'
 import type { FeishuBot } from '../deployment.ts'
 import { validItems, type Tally } from '../infra/commands.ts'
@@ -16,7 +16,11 @@ import { cursorAt, POLL_HORIZON_MS, polled, pollThreads as pollEach } from './po
 import type { FeishuConfig } from './feishu.ts'
 
 export const runFeishu = (ctx: SourceContext, signal: AbortSignal): Promise<unknown> =>
-  Promise.allSettled([watch, backfillLoop, chatNamesLoop].map(loop => loop(ctx, signal)))
+  Promise.allSettled([watch, backfillLoop, threadsLoop, chatNamesLoop].map(loop => loop(ctx, signal)))
+/** Chat names are a display aid that rarely changes; refreshing them on the polling cadence wasted reads. */
+const CHAT_NAMES_REFRESH_MS = 30 * 60_000
+/** Thread polling keeps its own one-minute cadence so a live Ticket's replies are still picked up promptly; idle Threads are throttled inside `pollThreads`. */
+const THREAD_POLL_MS = 60_000
 const enabled = (ctx: SourceContext): FeishuConfig | undefined => ctx.config<FeishuConfig>(SOURCE)
 const bot = (ctx: SourceContext): FeishuBot => {
   const resolved = ctx.deployment.feishu
@@ -113,7 +117,10 @@ export async function refreshChatNames(ctx: SourceContext, signal?: AbortSignal)
   ctx.state.set(KV.sources.labels(SOURCE), names)
   return names
 }
-/** Rereads the chat list every minute independently of history backfill (whose rounds can take much longer), so newly joined chats appear within a minute. */
+/**
+ * Rereads the chat list on its own cadence, independent of history backfill (whose rounds can take much longer).
+ * Names are a display aid and change rarely, so this runs every 30 minutes rather than paying one Feishu read a minute.
+ */
 async function chatNamesLoop(ctx: SourceContext, signal: AbortSignal): Promise<void> {
   await ctx.ready
   if (!available(ctx)) return
@@ -122,7 +129,7 @@ async function chatNamesLoop(ctx: SourceContext, signal: AbortSignal): Promise<v
       try { await refreshChatNames(ctx, signal) }
       catch { /* Names are a display aid; the stored list stays until a later read succeeds. */ }
     }
-    await delay(60_000, undefined, { signal }).catch(() => {})
+    await delay(CHAT_NAMES_REFRESH_MS, undefined, { signal }).catch(() => {})
   }
 }
 async function backfillLoop(ctx: SourceContext, signal: AbortSignal): Promise<void> {
@@ -151,14 +158,23 @@ async function backfillLoop(ctx: SourceContext, signal: AbortSignal): Promise<vo
         if (!signal.aborted) ctx.state.set(cursorKey, cursorAt(started))
       } catch (error) { if (!signal.aborted) errors.push(`${chatId}: ${String(error)}`) }
     }
-    await pollThreads(ctx, signal, tally)
     const skipped = tally.skipped ? `; ${tally.skipped} unreadable messages skipped` : ''
     if (!signal.aborted) ctx.report('history', errors.length
       ? { state: 'error', detail: errors.join('\n') }
       : { state: 'ready', detail: `Configured groups and known direct chats recovered${skipped}`, at: new Date().toISOString() })
-    await delay(60_000, undefined, { signal }).catch(() => {})
+    // Each round reads every topic of every chat, which dominates Feishu reads, so the cadence is configurable.
+    await delay((enabled(ctx)?.pollSeconds ?? 300) * 1000, undefined, { signal }).catch(() => {})
   }
 }
+async function threadsLoop(ctx: SourceContext, signal: AbortSignal): Promise<void> {
+  await ctx.ready
+  if (!available(ctx)) return
+  while (!signal.aborted) {
+    if (enabled(ctx)) await pollThreads(ctx, signal).catch(() => { /* Each failure stays on its Thread as `pollError`. */ })
+    await delay(THREAD_POLL_MS, undefined, { signal }).catch(() => {})
+  }
+}
+
 /**
  * Backfills chat messages and active topic replies between `since` and `until` before the caller advances the chat cursor.
  * Topics are stored as `{ id: lastSeenAt }`, and unsubscribed topics older than the polling horizon are pruned.
@@ -214,9 +230,37 @@ export function threadRef(ctx: SourceContext, thread: Thread): FeishuRef | undef
   const trigger = ctx.triggers.latest(thread.key)
   return trigger ? feishuRef(trigger) : undefined
 }
-/** Polls subscribed Feishu threads within the polling horizon so replies missed by the live stream become triggers. */
+/**
+ * Polls subscribed Feishu threads within the two-week horizon so replies the live stream does not deliver become triggers.
+ * A Thread with a live Ticket is checked every round, a Thread whose Ticket ended since the last check is checked once
+ * more, and an idle one at most every `idleThreadSeconds`.
+ */
 export async function pollThreads(ctx: SourceContext, signal?: AbortSignal, tally?: Tally): Promise<void> {
-  await pollEach(ctx, SOURCE, () => !!signal?.aborted, thread => pollThread(ctx, thread, signal, tally))
+  const idleMs = (enabled(ctx)?.idleThreadSeconds ?? 600) * 1000
+  // Live, just-ended and idle Threads are ordered by urgency in the skip predicate below.
+  await pollEach(ctx, SOURCE, () => !!signal?.aborted, async thread => {
+    // Snapshot the ended Tickets before reading: one that ends during this poll still earns the next round.
+    const ended = endedTickets(ctx, thread)
+    await pollThread(ctx, thread, signal, tally)
+    ctx.state.set(KV.feishu.ended(thread.key), ended)
+    // Only a completed poll refreshes the idle cadence, so a retry after a failure is not followed by a redundant round.
+    ctx.state.set(KV.feishu.polled(thread.key), new Date().toISOString())
+  }, thread => {
+    // Outside the two-week horizon nothing is polled, and this check runs before any state write.
+    if (!polled(ctx, thread)) return true
+    if (thread.subscriptions.some(id => { const ticket = ctx.tickets.get(id); return !!ticket && liveTicket(ticket) })) return false
+    // A failed poll retries on the next round.
+    if (thread.meta.pollError !== undefined) return false
+    // A Ticket that ended since the last poll started earns one more check of its replies.
+    const seen = new Set(ctx.state.get(KV.feishu.ended(thread.key)) ?? [])
+    if (endedTickets(ctx, thread).some(id => !seen.has(id))) return false
+    const last = Date.parse(ctx.state.get(KV.feishu.polled(thread.key)) ?? '')
+    return Number.isFinite(last) && Date.now() - last < idleMs
+  })
+}
+/** IDs of the Thread's subscribed Tickets that are already ended; their end times may predate or follow this poll. */
+function endedTickets(ctx: SourceContext, thread: Thread): string[] {
+  return thread.subscriptions.map(id => ctx.tickets.get(id)).filter(ticket => !!ticket?.ended).map(ticket => ticket!.id)
 }
 async function pollThread(ctx: SourceContext, thread: Thread, signal?: AbortSignal, tally?: Tally): Promise<void> {
   const ref = threadRef(ctx, thread)

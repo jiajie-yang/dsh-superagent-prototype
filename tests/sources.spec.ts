@@ -143,10 +143,177 @@ describe('feishu source', () => {
       actor: { id: 'ou_guest' }, human: true, text: 'more details', meta: expect.objectContaining({ threadId: 'omt_1' }) })
     expect(h.store.get('thread-seen:feishu:oc_1:om_root')).toEqual(expect.arrayContaining(['om_reply', 'om_mine', 'om_old']))
     expect(h.store.threads.get('feishu:oc_1:om_root')?.meta).toMatchObject({ threadId: 'omt_1', url: 'https://applink.feishu.cn/client/chat/open?openChatId=oc_1', facts: { chat: { value: 'oc_1' } } })
+    // An idle Thread (no live Ticket) that just polled successfully is throttled for the next round.
+    lark.mockClear()
+    await pollFeishuThreads(h)
+    expect(lark).not.toHaveBeenCalled()
+    // Once the idle interval elapsed, the next round polls again and records the failure on the Thread.
+    h.store.set('feishu-thread-polled:feishu:oc_1:om_root', new Date(Date.now() - 2 * 3600_000).toISOString())
     lark.mockRejectedValue(new Error('rate limited'))
     await pollFeishuThreads(h)
     expect(h.store.threads.get('feishu:oc_1:om_root')?.meta.pollError).toContain('rate limited')
     h.store.close()
+  })
+  it('throttles idle thread polling but checks a thread whose Ticket is live', async () => {
+    const h = host()
+    const source = feishuTrigger({ message_id: 'om_root', chat_id: 'oc_1', chat_type: 'group', sender_id: MEMBER, sender_type: 'user',
+      content: '@bot fix', create_time: '1', mentions: [{ id: 'ou_bot' }] }, 'ou_bot', 'cli_bot')!
+    h.store.triggers.save(source)
+    subscribed(h, source.threads[0]!, { chatId: 'oc_1', messageId: 'om_root', sourceTriggerId: source.id })
+    h.store.threads.save({ ...h.store.threads.get('feishu:oc_1:om_root')!, createdAt: '2025-09-01T00:00:00Z',
+      lastAt: new Date().toISOString() })
+    const lark = vi.spyOn(h.commands, 'lark').mockImplementation(async args => {
+      if (args[0] === 'api') return { items: [{ message_id: 'om_root', chat_id: 'oc_1', thread_id: 'omt_1' }] }
+      if (args[1] === '+messages-mget') return { messages: [] }
+      return { thread_id: 'omt_1', has_more: false, messages: [] }
+    })
+    await pollFeishuThreads(h)
+    expect(lark).toHaveBeenCalled()
+    // Without a live Ticket the successful poll throttles the next round to the idle cadence.
+    lark.mockClear()
+    await pollFeishuThreads(h)
+    expect(lark).not.toHaveBeenCalled()
+    // A live Ticket on the Thread bypasses the idle cadence.
+    h.store.tickets.save(openTicket('ticket'))
+    await pollFeishuThreads(h)
+    expect(lark).toHaveBeenCalled()
+    h.store.close()
+  })
+  it('polls a Thread again on the round after its Ticket ends', async () => {
+    const h = host()
+    const source = feishuTrigger({ message_id: 'om_root', chat_id: 'oc_1', chat_type: 'group', sender_id: MEMBER, sender_type: 'user',
+      content: '@bot fix', create_time: '1', mentions: [{ id: 'ou_bot' }] }, 'ou_bot', 'cli_bot')!
+    h.store.triggers.save(source)
+    subscribed(h, source.threads[0]!, { chatId: 'oc_1', messageId: 'om_root', sourceTriggerId: source.id })
+    h.store.threads.save({ ...h.store.threads.get('feishu:oc_1:om_root')!, createdAt: '2025-09-01T00:00:00Z',
+      lastAt: new Date().toISOString() })
+    const lark = vi.spyOn(h.commands, 'lark').mockImplementation(async args => {
+      if (args[0] === 'api') return { items: [{ message_id: 'om_root', chat_id: 'oc_1', thread_id: 'omt_1' }] }
+      if (args[1] === '+messages-mget') return { messages: [] }
+      return { thread_id: 'omt_1', has_more: false, messages: [] }
+    })
+    // An idle poll stamps the cadence, then a Ticket makes the Thread live and consults it again.
+    await pollFeishuThreads(h)
+    lark.mockClear()
+    h.store.tickets.save(openTicket('ticket'))
+    await pollFeishuThreads(h)
+    expect(lark).toHaveBeenCalled()
+    // Once that Ticket ends the Thread is polled on the next round, not after the idle interval.
+    lark.mockClear()
+    const ticket = h.store.tickets.get('ticket')!
+    h.store.tickets.save({ ...ticket, ended: { at: new Date(Date.now() + 5).toISOString(), by: 'human', outcome: 'completed' } })
+    await pollFeishuThreads(h)
+    expect(lark).toHaveBeenCalled()
+    h.store.close()
+  })
+  it('polls once for a Ticket that started and ended between two rounds', async () => {
+    const h = host()
+    const source = feishuTrigger({ message_id: 'om_root', chat_id: 'oc_1', chat_type: 'group', sender_id: MEMBER, sender_type: 'user',
+      content: '@bot fix', create_time: '1', mentions: [{ id: 'ou_bot' }] }, 'ou_bot', 'cli_bot')!
+    h.store.triggers.save(source)
+    subscribed(h, source.threads[0]!, { chatId: 'oc_1', messageId: 'om_root', sourceTriggerId: source.id })
+    h.store.threads.save({ ...h.store.threads.get('feishu:oc_1:om_root')!, createdAt: '2025-09-01T00:00:00Z',
+      lastAt: new Date().toISOString() })
+    const lark = vi.spyOn(h.commands, 'lark').mockImplementation(async args => {
+      if (args[0] === 'api') return { items: [{ message_id: 'om_root', chat_id: 'oc_1', thread_id: 'omt_1' }] }
+      if (args[1] === '+messages-mget') return { messages: [] }
+      return { thread_id: 'omt_1', has_more: false, messages: [] }
+    })
+    await pollFeishuThreads(h)
+    lark.mockClear()
+    // The Ticket never became visible to a round, so only its end proves the replies may have changed.
+    await new Promise(resolve => setTimeout(resolve, 5))
+    h.store.tickets.save({ ...openTicket('ticket'), ended: { at: new Date().toISOString(), by: 'human', outcome: 'completed' } })
+    await pollFeishuThreads(h)
+    expect(lark).toHaveBeenCalled()
+    lark.mockClear()
+    await pollFeishuThreads(h)
+    expect(lark).not.toHaveBeenCalled()
+    h.store.close()
+  })
+  it('polls once when a Ticket ends whose end time predates the poll that completed after it', async () => {
+    const h = host()
+    const source = feishuTrigger({ message_id: 'om_root', chat_id: 'oc_1', chat_type: 'group', sender_id: MEMBER, sender_type: 'user',
+      content: '@bot fix', create_time: '1', mentions: [{ id: 'ou_bot' }] }, 'ou_bot', 'cli_bot')!
+    h.store.triggers.save(source)
+    subscribed(h, source.threads[0]!, { chatId: 'oc_1', messageId: 'om_root', sourceTriggerId: source.id })
+    h.store.threads.save({ ...h.store.threads.get('feishu:oc_1:om_root')!, createdAt: '2025-09-01T00:00:00Z',
+      lastAt: new Date().toISOString() })
+    const lark = vi.spyOn(h.commands, 'lark').mockImplementation(async args => {
+      if (args[0] === 'api') return { items: [{ message_id: 'om_root', chat_id: 'oc_1', thread_id: 'omt_1' }] }
+      if (args[1] === '+messages-mget') return { messages: [] }
+      return { thread_id: 'omt_1', has_more: false, messages: [] }
+    })
+    await pollFeishuThreads(h)
+    lark.mockClear()
+    // A remote merge is recorded with its merge time, which is older than the local poll that already completed.
+    h.store.tickets.save({ ...openTicket('ticket'), ended: { at: new Date(Date.now() - 3600_000).toISOString(), by: 'executor', outcome: 'merged' } })
+    await pollFeishuThreads(h)
+    expect(lark).toHaveBeenCalled()
+    h.store.close()
+  })
+  it('polls again when a Ticket ends while the Feishu read is in flight', async () => {
+    const h = host()
+    const source = feishuTrigger({ message_id: 'om_root', chat_id: 'oc_1', chat_type: 'group', sender_id: MEMBER, sender_type: 'user',
+      content: '@bot fix', create_time: '1', mentions: [{ id: 'ou_bot' }] }, 'ou_bot', 'cli_bot')!
+    h.store.triggers.save(source)
+    subscribed(h, source.threads[0]!, { chatId: 'oc_1', messageId: 'om_root', sourceTriggerId: source.id })
+    h.store.threads.save({ ...h.store.threads.get('feishu:oc_1:om_root')!, createdAt: '2025-09-01T00:00:00Z',
+      lastAt: new Date().toISOString() })
+    let endedDuringRead = false
+    const lark = vi.spyOn(h.commands, 'lark').mockImplementation(async args => {
+      if (args[0] === 'api') return { items: [{ message_id: 'om_root', chat_id: 'oc_1', thread_id: 'omt_1' }] }
+      if (args[1] === '+messages-mget') return { messages: [] }
+      // The end arrives after this poll already snapshotted the ended state and read the server.
+      if (!endedDuringRead) {
+        endedDuringRead = true
+        h.store.tickets.save({ ...openTicket('ticket'), ended: { at: new Date().toISOString(), by: 'human', outcome: 'stopped' } })
+      }
+      return { thread_id: 'omt_1', has_more: false, messages: [] }
+    })
+    await pollFeishuThreads(h)
+    lark.mockClear()
+    await pollFeishuThreads(h)
+    expect(lark).toHaveBeenCalled()
+    h.store.close()
+  })
+  it('leaves a Thread outside the two-week horizon alone without writing state', async () => {
+    const h = host()
+    const source = feishuTrigger({ message_id: 'om_root', chat_id: 'oc_1', chat_type: 'group', sender_id: MEMBER, sender_type: 'user',
+      content: '@bot fix', create_time: '1', mentions: [{ id: 'ou_bot' }] }, 'ou_bot', 'cli_bot')!
+    h.store.triggers.save(source)
+    subscribed(h, source.threads[0]!)
+    h.store.threads.save({ ...h.store.threads.get('feishu:oc_1:om_root')!,
+      lastAt: new Date(Date.now() - 15 * 24 * 3600_000).toISOString() })
+    const lark = vi.spyOn(h.commands, 'lark').mockResolvedValue({ items: [] })
+    await pollFeishuThreads(h)
+    expect(lark).not.toHaveBeenCalled()
+    expect(h.store.get('feishu-thread-polled:feishu:oc_1:om_root')).toBeUndefined()
+    h.store.close()
+  })
+  it('throttles the round after a successful retry instead of polling again', async () => {
+    const h = host()
+    const source = feishuTrigger({ message_id: 'om_root', chat_id: 'oc_1', chat_type: 'group', sender_id: MEMBER, sender_type: 'user',
+      content: '@bot fix', create_time: '1', mentions: [{ id: 'ou_bot' }] }, 'ou_bot', 'cli_bot')!
+    h.store.triggers.save(source)
+    subscribed(h, source.threads[0]!, { chatId: 'oc_1', messageId: 'om_root', sourceTriggerId: source.id })
+    h.store.threads.save({ ...h.store.threads.get('feishu:oc_1:om_root')!, createdAt: '2025-09-01T00:00:00Z',
+      lastAt: new Date().toISOString() })
+    const lark = vi.spyOn(h.commands, 'lark').mockRejectedValueOnce(new Error('feishu down')).mockImplementation(async args => {
+      if (args[0] === 'api') return { items: [{ message_id: 'om_root', chat_id: 'oc_1', thread_id: 'omt_1' }] }
+      if (args[1] === '+messages-mget') return { messages: [] }
+      return { thread_id: 'omt_1', has_more: false, messages: [] }
+    })
+    await pollFeishuThreads(h)
+    expect(h.store.threads.get('feishu:oc_1:om_root')?.meta.pollError).toContain('feishu down')
+    await pollFeishuThreads(h)
+    lark.mockClear()
+    await pollFeishuThreads(h)
+    expect(lark).not.toHaveBeenCalled()
+    h.store.close()
+  })
+  it('defaults Feishu polling to five minutes and idle threads to ten', () => {
+    expect(feishuKind.schema.parse({ cli: 'lark-bot' })).toMatchObject({ pollSeconds: 300, idleThreadSeconds: 600 })
   })
   it('translates a polled topic reply as the event consumer translates the live event', async () => {
     const h = host()
@@ -212,6 +379,26 @@ describe('feishu source', () => {
     const now = new Date().toISOString()
     await backfillChat(h, 'oc_team', false, new Date(Date.now() - 60_000).toISOString(), now, new AbortController().signal)
     expect(h.store.get('feishu-history-threads:oc_team')).toEqual({ omt_followed: old })
+    h.store.close()
+  })
+  it('recovers a topic reply the chat listing does not return, in a chat whose root is outside the window', async () => {
+    const h = host()
+    vi.spyOn(h.commands, 'withSignal').mockReturnValue(h.commands)
+    const old = new Date(Date.now() - 3600_000).toISOString()
+    h.store.set('feishu-history-threads:oc_team', { omt_old: old })
+    const reply = { message_id: 'om_reply', chat_id: 'oc_team', thread_id: 'omt_old', create_time: String(Date.now() - 1000),
+      sender: { id: 'ou_bob', sender_type: 'user' }, body: { content: '{"text":"@bot still broken"}' }, mentions: [{ id: 'ou_bot' }] }
+    const scans: string[] = []
+    vi.spyOn(h.commands, 'lark').mockImplementation(async args => {
+      const params = JSON.parse(args[args.indexOf('--params') + 1]!) as { container_id_type: string; container_id: string }
+      scans.push(`${params.container_id_type}:${params.container_id}`)
+      // A regular group lists only the topic root; the reply is visible through the thread query alone.
+      return { has_more: false, items: params.container_id_type === 'thread' ? [reply] : [] }
+    })
+    const now = new Date().toISOString()
+    await backfillChat(h, 'oc_team', false, new Date(Date.now() - 60_000).toISOString(), now, new AbortController().signal)
+    expect(scans).toContain('thread:omt_old')
+    expect(h.receive.mock.calls.map(([trigger]) => trigger.meta.messageId)).toContain('om_reply')
     h.store.close()
   })
   it('refuses a history page with a message outside its chat or topic, and a page token that does not advance', async () => {
